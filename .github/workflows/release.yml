@@ -77,7 +77,7 @@ jobs:
           strip target/release/yabridgectl winvst-bridge/target/release/winvst-bridge
 
       - name: Check that the window fix is in the build
-        run: strings build/yabridge-host.exe.so | grep -q "Could not track the editor's ancestor windows"
+        run: strings build/yabridge-host.exe.so | grep -F "Could not track the editor's ancestor windows" > /dev/null
 
       - name: Build .deb, .rpm and Arch packages
         run: |
