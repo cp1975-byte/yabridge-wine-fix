@@ -36,7 +36,7 @@ jobs:
           wget -qO /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key
           wget -qNP /etc/apt/sources.list.d/ https://dl.winehq.org/wine-builds/ubuntu/dists/jammy/winehq-jammy.sources
           apt-get update
-          apt-get install -y --install-recommends wine-stable-dev
+          apt-get install -y --install-recommends winehq-stable wine-stable-dev
           pip3 install "meson==${MESON_VERSION}"
           echo "/opt/wine-stable/bin" >> "$GITHUB_PATH"
 
@@ -58,6 +58,7 @@ jobs:
 
       - name: Build yabridge
         run: |
+          export PATH="/opt/wine-stable/bin:$PATH"
           winegcc --version
           meson setup build --buildtype=release --cross-file=cross-wine.conf --unity=on --unity-size=1000
           ninja -C build
