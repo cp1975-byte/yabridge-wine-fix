@@ -8,6 +8,28 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed (yabridge-wine-fix)
+
+- Plugin editors on **Wine 9.22 and newer** (10, 11, 12): Wine is now told the
+  plugin window's real size instead of the DAW window's size, and its absolute
+  position is tracked through every ancestor window up to the window manager
+  frame. This fixes offset mouse clicks and menus opening in the wrong place
+  after moving the DAW window.
+- Wine's configure requests are now answered with a synthetic
+  `ConfigureNotify`, as ICCCM 4.1.5 requires a window manager to do.
+- `WM_STATE` is now set to Withdrawn when the Wine window is unmapped, so
+  reopened editors no longer stay blank.
+- The editor position is re-checked when the mouse enters the editor.
+- Fixed pointer maths overflowing when the window is dragged past the top or
+  left edge of the screen.
+- Fixed reading `_NET_ACTIVE_WINDOW` without checking its length.
+
+### Added (yabridge-wine-fix)
+
+- **WinVST Bridge**, a graphical manager for plugin folders, syncing,
+  compatibility options and the Wine fix.
+- `.deb`, `.rpm` and Arch packages built by GitHub Actions.
+
 ### Breaking changes
 
 - Yabridgectl now respects the `LXVST_PATH`, `VST_PATH`, and `VST3_PATH`

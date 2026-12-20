@@ -1,0 +1,81 @@
+# Builds .deb, .rpm and Arch packages from the files in build/ and the release binaries.
+# Run from the repository root:  VERSION=5.1.1 RELEASE=1 nfpm pkg -f packaging/nfpm.yaml -p deb -t dist/
+name: yabridge-wine-fix
+arch: amd64
+platform: linux
+version: ${VERSION}
+release: ${RELEASE}
+section: sound
+priority: optional
+maintainer: cp1975-byte <188579074+cp1975-byte@users.noreply.github.com>
+description: |
+  yabridge with a fix for plugin windows on Wine 9.22 and newer, plus WinVST Bridge.
+  yabridge lets you use Windows VST2, VST3 and CLAP plugins in Linux DAWs.
+  This build fixes offset mouse clicks, misplaced menus and blank editors on
+  current Wine versions, and adds WinVST Bridge, a graphical manager that finds
+  plugins in your Wine prefix and sets them up for your DAW.
+vendor: yabridge-wine-fix
+homepage: https://github.com/cp1975-byte/yabridge-wine-fix
+license: GPL-3.0-or-later
+
+provides:
+  - yabridge
+  - yabridgectl
+conflicts:
+  - yabridge
+  - yabridgectl
+  - yabridge-bin
+  - yabridge-git
+replaces:
+  - yabridge
+  - yabridgectl
+
+overrides:
+  deb:
+    depends:
+      - libxcb1
+    recommends:
+      - winehq-staging | winehq-stable | wine
+  rpm:
+    depends:
+      - libxcb
+    recommends:
+      - wine
+  archlinux:
+    depends:
+      - libxcb
+      - wine
+
+contents:
+  - src: build/yabridge-host.exe
+    dst: /usr/bin/yabridge-host.exe
+    file_info: { mode: 0755 }
+  - src: build/yabridge-host.exe.so
+    dst: /usr/bin/yabridge-host.exe.so
+    file_info: { mode: 0755 }
+  - src: build/libyabridge-vst2.so
+    dst: /usr/lib/libyabridge-vst2.so
+  - src: build/libyabridge-vst3.so
+    dst: /usr/lib/libyabridge-vst3.so
+  - src: build/libyabridge-clap.so
+    dst: /usr/lib/libyabridge-clap.so
+  - src: build/libyabridge-chainloader-vst2.so
+    dst: /usr/lib/libyabridge-chainloader-vst2.so
+  - src: build/libyabridge-chainloader-vst3.so
+    dst: /usr/lib/libyabridge-chainloader-vst3.so
+  - src: build/libyabridge-chainloader-clap.so
+    dst: /usr/lib/libyabridge-chainloader-clap.so
+  - src: target/release/yabridgectl
+    dst: /usr/bin/yabridgectl
+    file_info: { mode: 0755 }
+  - src: winvst-bridge/target/release/winvst-bridge
+    dst: /usr/bin/winvst-bridge
+    file_info: { mode: 0755 }
+  - src: packaging/winvst-bridge.desktop
+    dst: /usr/share/applications/winvst-bridge.desktop
+  - src: packaging/winvst-bridge.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/winvst-bridge.svg
+  - src: COPYING
+    dst: /usr/share/licenses/yabridge-wine-fix/COPYING
+  - src: README.md
+    dst: /usr/share/doc/yabridge-wine-fix/README.md

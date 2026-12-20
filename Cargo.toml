@@ -1,3 +1,4 @@
 [workspace]
+exclude = ["winvst-bridge"]
 members = ["tools/yabridgectl"]
 resolver = "3"

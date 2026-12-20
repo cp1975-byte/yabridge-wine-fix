@@ -1,0 +1,546 @@
+--- a/src/wine-host/editor.h
++++ b/src/wine-host/editor.h
+@@ -16,8 +16,10 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <memory>
+ #include <optional>
++#include <vector>
+ 
+ #include <windows.h>
+ #include <function2/function2.hpp>
+@@ -321,9 +323,39 @@
+     void redetect_host_window() noexcept;
+ 
+     /**
+-     * Get offset of parent window to fix mouse coordinates.
++     * WINE-FIX: Subscribe to `StructureNotify` on every ancestor of
++     * `parent_window_` up to (and including) the child of the root window,
++     * which is usually the window manager's frame. Moving the DAW's window only
++     * generates `ConfigureNotify` events on the topmost windows, so if we only
++     * listen on `host_window_` (which may be an inner window when the host
++     * doesn't set `WM_WINDOW_ROLE`), Wine never learns that the window moved.
++     * That results in offset mouse clicks and popups/menus opening in the old
++     * location with Wine 9.22+ and Wine 10/11. Called from the constructor and
++     * after every `ReparentNotify`.
++     */
++    void retrack_ancestor_windows() noexcept;
++
++    /**
++     * WINE-FIX: Emulate what a window manager does for a managed window (ICCCM
++     * 4.1.5): send Wine a synthetic `ConfigureNotify` containing the Wine
++     * window's _absolute_ root position and its _own_ size. The old code sent
++     * the size of the parent window instead (and 0x0 when the parent had not
++     * yet received an event), which made Wine resize the plugin's Win32 window
++     * to the wrong size with the new window state tracking in Wine 10+.
++     *
++     * @param force Send the event even if the geometry didn't change since the
++     *   last event we sent. Used after Wine itself reconfigured its window,
++     *   since the X server then sends Wine a real event with relative (0, 0)
++     *   coordinates that we need to correct.
+      */
+-    std::array<int16_t, 2> get_parent_window_offset();
++    void sync_wine_window_config(bool force) noexcept;
++
++    /**
++     * WINE-FIX: Set the ICCCM `WM_STATE` property on `wine_window_`. Wine 9.22+
++     * waits for this property to change after mapping and unmapping managed
++     * windows.
++     */
++    void set_wine_wm_state(uint32_t state) noexcept;
+ 
+     /**
+      * Reparent `child` to `new_parent`. This includes the flush.
+@@ -353,11 +385,22 @@
+     Size wrapper_window_size_;
+ 
+     /**
+-     * Last received configurations for the host and parent windows.
++     * WINE-FIX: The ancestors of `parent_window_` (excluding `parent_window_`
++     * itself) we're currently listening to for `StructureNotify` events.
++     */
++    std::vector<xcb_window_t> tracked_ancestors_;
++
++    /**
++     * WINE-FIX: The last geometry (absolute x, absolute y, width, height) we
++     * told Wine about through a synthetic `ConfigureNotify`, used to avoid
++     * flooding Wine with identical events while the DAW window is dragged.
++     */
++    std::optional<std::array<int32_t, 4>> last_sent_config_;
++
++    /**
++     * WINE-FIX: The atom corresponding to `_NET_FRAME_EXTENTS`.
+      */
+-    xcb_configure_notify_event_t host_window_config_;
+-    xcb_configure_notify_event_t parent_window_config_;
+-    bool parent_window_config_abs_;
++    xcb_atom_t net_frame_extents_property_;
+ 
+     /**
+      * The atom corresponding to `WM_STATE`.
+--- a/src/wine-host/editor.cpp
++++ b/src/wine-host/editor.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include "editor.h"
+ 
++#include <algorithm>
+ #include <iostream>
+ #include <sstream>
+ 
+@@ -78,7 +79,16 @@
+  */
+ constexpr uint32_t wrapper_event_mask =
+     XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_STRUCTURE_NOTIFY |
+-    XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE;
++    // WINE-FIX: Needed to see Wine's own `ConfigureNotify` and `UnmapNotify`
++    //           events for `wine_window_`, so we can act like a window manager
++    XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY | XCB_EVENT_MASK_KEY_PRESS |
++    XCB_EVENT_MASK_KEY_RELEASE;
++
++/**
++ * WINE-FIX: The event mask for every ancestor of `parent_window_` above it. We
++ * only need to know when these windows move or get reparented.
++ */
++constexpr uint32_t ancestor_event_mask = XCB_EVENT_MASK_STRUCTURE_NOTIFY;
+ 
+ /**
+  * The name of the X11 property on the root window used to denote the active
+@@ -110,6 +120,21 @@
+  */
+ constexpr uint32_t icccm_wm_state_normal = 1;
+ 
++/**
++ * WINE-FIX: The `WM_STATE` value for a window that is no longer mapped. A
++ * window manager sets this after the client unmaps its window, and Wine 9.22+
++ * waits for it before it considers the window hidden. Without it, hiding and
++ * reshowing an editor (Ardour, Bitwig, REAPER's FX chain) could leave the
++ * plugin GUI blank or unresponsive.
++ */
++constexpr uint32_t icccm_wm_state_withdrawn = 0;
++
++/**
++ * WINE-FIX: The EWMH property a window manager sets to tell clients how large
++ * their decorations are. Our embedded window has none.
++ */
++constexpr char net_frame_extents_property_name[] = "_NET_FRAME_EXTENTS";
++
+ // `xdnd_aware_property_name` was moved to `editor.h` so the unity build
+ // succeeds
+ 
+@@ -282,9 +307,8 @@
+       x11_connection_(xcb_connect(nullptr, nullptr), xcb_disconnect),
+       dnd_proxy_handle_(WineXdndProxy::get_handle()),
+       wrapper_window_size_(initial_size.value_or(Size(128, 128))),
+-      host_window_config_({}),
+-      parent_window_config_({}),
+-      parent_window_config_abs_(false),
++      net_frame_extents_property_(
++          get_atom_by_name(*x11_connection_, net_frame_extents_property_name)),
+       xcb_wm_state_property_(
+           get_atom_by_name(*x11_connection_, icccm_wm_state_property_name)),
+       xcb_wm_window_role_property_(
+@@ -402,6 +426,13 @@
+     xcb_flush(x11_connection_.get());
+ 
+     do_reparent(wine_window_, wrapper_window_.window_);
++
++    // WINE-FIX: Listen for moves on every ancestor window, and tell Wine where
++    //           its window actually is right away instead of waiting for the
++    //           first event (which might never come if the DAW's window does
++    //           not move).
++    retrack_ancestor_windows();
++    sync_wine_window_config(true);
+ }
+ 
+ void Editor::resize(uint16_t width, uint16_t height) {
+@@ -464,24 +495,118 @@
+     ShowWindow(win32_window_.handle_, SW_SHOWNORMAL);
+ }
+ 
+-std::array<int16_t, 2> Editor::get_parent_window_offset() {
++void Editor::retrack_ancestor_windows() noexcept {
++    try {
++        const auto ancestors =
++            find_ancestor_windows(*x11_connection_, parent_window_);
++
++        // `ancestors[0]` is `parent_window_` itself, which keeps its own event
++        // mask
++        std::vector<xcb_window_t> new_ancestors(ancestors.begin() + 1,
++                                                ancestors.end());
++
++        // Stop listening to windows that are no longer our ancestors. They may
++        // already have been destroyed, so errors are fine here (we don't use
++        // the checked variant).
++        for (const xcb_window_t old_window : tracked_ancestors_) {
++            if (std::find(new_ancestors.begin(), new_ancestors.end(),
++                          old_window) == new_ancestors.end() &&
++                old_window != parent_window_) {
++                constexpr uint32_t no_event_mask = XCB_EVENT_MASK_NO_EVENT;
++                xcb_change_window_attributes(x11_connection_.get(), old_window,
++                                             XCB_CW_EVENT_MASK, &no_event_mask);
++            }
++        }
++
++        for (const xcb_window_t window : new_ancestors) {
++            xcb_change_window_attributes(x11_connection_.get(), window,
++                                         XCB_CW_EVENT_MASK,
++                                         &ancestor_event_mask);
++        }
++
++        logger_.log_editor_trace([&]() {
++            return "DEBUG: Tracking " + std::to_string(new_ancestors.size()) +
++                   " ancestor window(s) of " + std::to_string(parent_window_);
++        });
++
++        tracked_ancestors_ = std::move(new_ancestors);
++        xcb_flush(x11_connection_.get());
++    } catch (const std::runtime_error& error) {
++        std::cerr << "Could not track the editor's ancestor windows: "
++                  << error.what() << std::endl;
++    }
++}
+ 
++void Editor::sync_wine_window_config(bool force) noexcept {
+     xcb_generic_error_t* error = nullptr;
+-    const xcb_window_t root =
+-        get_root_window(*x11_connection_, parent_window_);
+-    const xcb_translate_coordinates_cookie_t coord_cookie =
+-        xcb_translate_coordinates(x11_connection_.get(), parent_window_, root, 0, 0);
+-    const std::unique_ptr<xcb_translate_coordinates_reply_t> coord_reply(
+-        xcb_translate_coordinates_reply(x11_connection_.get(), coord_cookie, &error));
+-    THROW_X11_ERROR(error);
++
++    // The Wine window's own size, not the size of the window it's embedded in
++    const xcb_get_geometry_cookie_t geometry_cookie =
++        xcb_get_geometry(x11_connection_.get(), wine_window_);
++    const std::unique_ptr<xcb_get_geometry_reply_t> geometry(
++        xcb_get_geometry_reply(x11_connection_.get(), geometry_cookie, &error));
++    if (error) {
++        // This happens when Ardour hides the editor, that's fine
++        free(error);
++        return;
++    }
++
++    // And its absolute position on the root window. This one query replaces
++    // all the bookkeeping that tried to add up relative positions of the host
++    // and parent windows, which broke whenever a host had an extra window in
++    // between or when only some events were synthetic.
++    const xcb_translate_coordinates_cookie_t translate_cookie =
++        xcb_translate_coordinates(x11_connection_.get(), wine_window_,
++                                  geometry->root, 0, 0);
++    const std::unique_ptr<xcb_translate_coordinates_reply_t> translated(
++        xcb_translate_coordinates_reply(x11_connection_.get(),
++                                        translate_cookie, &error));
++    if (error) {
++        free(error);
++        return;
++    }
++
++    const std::array<int32_t, 4> config{translated->dst_x, translated->dst_y,
++                                        geometry->width, geometry->height};
++    if (!force && last_sent_config_ == config) {
++        return;
++    }
++    last_sent_config_ = config;
++
++    xcb_configure_notify_event_t event{};
++    event.response_type = XCB_CONFIGURE_NOTIFY;
++    event.event = wine_window_;
++    event.window = wine_window_;
++    event.above_sibling = XCB_NONE;
++    event.x = static_cast<int16_t>(config[0]);
++    event.y = static_cast<int16_t>(config[1]);
++    event.width = static_cast<uint16_t>(config[2]);
++    event.height = static_cast<uint16_t>(config[3]);
++    event.border_width = 0;
++    event.override_redirect = false;
+ 
+     logger_.log_editor_trace([&]() {
+-        return "DEBUG: Parent window offset " +
+-        std::to_string(coord_reply->dst_x) +
+-        "x" +
+-        std::to_string(coord_reply->dst_y);
++        return "DEBUG: Translated coords: " + std::to_string(event.window) +
++               " : " + std::to_string(event.width) + "x" +
++               std::to_string(event.height) + "+" + std::to_string(event.x) +
++               "+" + std::to_string(event.y) + (force ? " (forced)" : "");
+     });
+-    return {coord_reply->dst_x, coord_reply->dst_y};
++
++    // Only Wine listens for `StructureNotify` on its own window, so we won't
++    // receive this event ourselves
++    xcb_send_event(x11_connection_.get(), false, wine_window_,
++                   XCB_EVENT_MASK_STRUCTURE_NOTIFY,
++                   reinterpret_cast<const char*>(&event));
++    xcb_flush(x11_connection_.get());
++}
++
++void Editor::set_wine_wm_state(uint32_t state) noexcept {
++    const std::array<uint32_t, 2> values{state, XCB_NONE};
++    xcb_change_property(x11_connection_.get(), XCB_PROP_MODE_REPLACE,
++                        wine_window_, xcb_wm_state_property_,
++                        xcb_wm_state_property_, 32, values.size(),
++                        values.data());
++    xcb_flush(x11_connection_.get());
+ }
+ 
+ void Editor::handle_x11_events() noexcept {
+@@ -524,6 +649,12 @@
+ 
+                     redetect_host_window();
+ 
++                    // WINE-FIX: The chain of windows above us changed, so
++                    //           listen to the new ancestors and tell Wine about
++                    //           its new absolute position
++                    retrack_ancestor_windows();
++                    sync_wine_window_config(true);
++
+                     // If the `editor_force_dnd` option is set, we'll strip
+                     // `XdndAware` from all of `wine_window_`'s ancestors
+                     // (including `parent_window_`) to forcefully enable
+@@ -573,81 +704,19 @@
+                                (is_synthetic_event ? " (synthetic)" : "");
+                     });
+ 
+-                    // If the host window is different from the parent window
+-                    // then the Wine window is at a non-zero offset from the
+-                    // top-left corner. The host window will always receive
+-                    // absolute position information in its events, sent from
+-                    // the window manager, while the parent window might receive
+-                    // position changes relative to the host window when it is a
+-                    // child window.
+-                    //
+-                    // For VST2 plugins in Ardour, there seems to be an
+-                    // intermediate wrapper window. However, this window
+-                    // receives synthetic (absolute) ConfigureNotify events, so
+-                    // in this case we keep track of its position directly.
+-                    // If this happens once, we ignore all real ConfigureNotify
+-                    // events, as the relative position will not be correct if
+-                    // there is another offset window between the parent window
+-                    // and the host window (as is the case in Ardour). However,
+-                    // we still accept the new dimensions of real
+-                    // ConfigureNotify events, as this is necessary for resizing
+-                    // to work properly.
+-                    if (event->window == host_window_ && is_synthetic_event) {
+-                        host_window_config_ = *event;
+-                    }
+-                    if (event->window == parent_window_) {
+-                        if (is_synthetic_event || !parent_window_config_abs_) {
+-                            parent_window_config_ = *event;
+-                            parent_window_config_abs_ = is_synthetic_event;
+-                        } else {
+-                            parent_window_config_.width = event->width;
+-                            parent_window_config_.height = event->height;
+-                        }
+-                    }
+-
+-                    // Window managers are expected to send ConfigureNotify to
+-                    // their managed windows whenever the window is being moved
+-                    // or resized by the user, so that application don't have to
+-                    // do all the relative positioning computation themselves.
+-                    // Wine also expects this and ignores position changes on
+-                    // its window parents, and its window position would get out
+-                    // of sync without this event.
+-                    if (event->window == host_window_ ||
+-                        event->window == parent_window_) {
+-                        xcb_configure_notify_event_t translated_event{};
+-                        translated_event.response_type = XCB_CONFIGURE_NOTIFY;
+-                        translated_event.event = wine_window_;
+-                        translated_event.window = wine_window_;
+-                        translated_event.width = parent_window_config_.width;
+-                        translated_event.height = parent_window_config_.height;
+-                        translated_event.x = parent_window_config_.x;
+-                        translated_event.y = parent_window_config_.y;
+-                        if (!parent_window_config_abs_ &&
+-                            parent_window_ != host_window_) {
+-                            translated_event.x += host_window_config_.x;
+-                            translated_event.y += host_window_config_.y;
+-                        }
+-                        if (!is_synthetic_event) {
+-                            const std::array<int16_t, 2> offset = get_parent_window_offset();
+-                            translated_event.x = offset[0];
+-                            translated_event.y = offset[1];
+-                        }
+-                        logger_.log_editor_trace([&]() {
+-                            return "DEBUG: Translated coords: " +
+-                                   std::to_string(translated_event.window) +
+-                                   " : " +
+-                                   std::to_string(translated_event.width) +
+-                                   "x" +
+-                                   std::to_string(translated_event.height) +
+-                                   "+" + std::to_string(translated_event.x) +
+-                                   "+" + std::to_string(translated_event.y);
+-                        });
+-                        xcb_send_event(
+-                            x11_connection_.get(), false, wine_window_,
+-                            XCB_EVENT_MASK_STRUCTURE_NOTIFY |
+-                                XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+-                            reinterpret_cast<char*>(&translated_event));
+-                        xcb_flush(x11_connection_.get());
++                    // WINE-FIX: Any move or resize of the parent window, of
++                    //           one of its ancestors (including the window
++                    //           manager's frame), or of our wrapper window
++                    //           means Wine's idea of where its window is on
++                    //           screen may be stale. When Wine's own window
++                    //           was reconfigured, the X server just sent Wine
++                    //           a real event with coordinates relative to our
++                    //           wrapper window (so 0, 0), and we always need
++                    //           to correct that.
++                    if (event->window == wine_window_) {
++                        sync_wine_window_config(true);
++                    } else {
++                        sync_wine_window_config(false);
+                     }
+                 } break;
+                 // We're listening for `ConfigureRequest` events on the wrapper
+@@ -673,6 +742,13 @@
+                     xcb_configure_window(x11_connection_.get(), wine_window_,
+                                          value_mask, values.data());
+                     xcb_flush(x11_connection_.get());
++
++                    // WINE-FIX: ICCCM 4.1.5: a window manager must answer a
++                    //           configure request with a synthetic
++                    //           `ConfigureNotify` in root coordinates. Wine 10+
++                    //           tracks its pending configure requests and
++                    //           otherwise keeps a wrong window rectangle.
++                    sync_wine_window_config(true);
+                 } break;
+                 // We're listening for `MapRequest` events on the wrapper
+                 // window. This is received whenever Wine wants to map its
+@@ -691,13 +767,38 @@
+                     });
+                     xcb_map_window(x11_connection_.get(), wine_window_);
+ 
+-                    const std::array<uint32_t, 2> values{icccm_wm_state_normal,
+-                                                         0};
+-                    xcb_change_property(
+-                        x11_connection_.get(), XCB_PROP_MODE_REPLACE,
+-                        wine_window_, xcb_wm_state_property_,
+-                        xcb_wm_state_property_, 32, 2, values.data());
+-                    xcb_flush(x11_connection_.get());
++                    // WINE-FIX: Our window has no decorations, tell Wine so
++                    //           it doesn't wait for or guess frame extents
++                    if (net_frame_extents_property_ != XCB_ATOM_NONE) {
++                        const std::array<uint32_t, 4> no_extents{0, 0, 0, 0};
++                        xcb_change_property(
++                            x11_connection_.get(), XCB_PROP_MODE_REPLACE,
++                            wine_window_, net_frame_extents_property_,
++                            XCB_ATOM_CARDINAL, 32, no_extents.size(),
++                            no_extents.data());
++                    }
++
++                    set_wine_wm_state(icccm_wm_state_normal);
++                    sync_wine_window_config(true);
++                } break;
++                // WINE-FIX: When Wine hides its window (`ShowWindow(SW_HIDE)`,
++                //           or the host hides the editor), a window manager
++                //           would set `WM_STATE` to `WithdrawnState`. Wine
++                //           9.22+ waits for that, and without it the next
++                //           show could be ignored, leaving a blank editor.
++                case XCB_UNMAP_NOTIFY: {
++                    const auto event =
++                        reinterpret_cast<xcb_unmap_notify_event_t*>(
++                            generic_event.get());
++                    if (event->window == wine_window_) {
++                        logger_.log_editor_trace([&]() {
++                            return "DEBUG: UnmapNotify for Wine window " +
++                                   std::to_string(event->window);
++                        });
++
++                        set_wine_wm_state(icccm_wm_state_withdrawn);
++                        last_sent_config_.reset();
++                    }
+                 } break;
+                 // We want to grab keyboard input focus when the user hovers
+                 // over our embedded Wine window AND that window is a child of
+@@ -728,6 +829,18 @@
+                                ")";
+                     });
+ 
++                    // WINE-FIX: The original comment on `ConfigureNotify`
++                    //           promised this, but the code never did it.
++                    //           Some hosts and compositors (XWayland) don't
++                    //           always report moves of the DAW's window, so
++                    //           we'll double check Wine's window position
++                    //           whenever the mouse enters the editor. This is
++                    //           cheap because nothing is sent when nothing
++                    //           changed.
++                    if (event_type == XCB_ENTER_NOTIFY) {
++                        sync_wine_window_config(false);
++                    }
++
+                     if (window == parent_window_ ||
+                         window == wrapper_window_.window_) {
+                         // In case the WM somehow does not support
+@@ -1000,10 +1113,15 @@
+     // We know the mouse coordinates relative to the root window, and we know
+     // the mouse coordinates relative to `wine_window_`, so we can skip a
+     // request by calculating Wine window's coordinates ourself.
+-    const uint16_t x11_x_pos =
+-        query_pointer_reply->root_x - query_pointer_reply->win_x;
+-    const uint16_t x11_y_pos =
+-        query_pointer_reply->root_y - query_pointer_reply->win_y;
++    // WINE-FIX: These used to be `uint16_t`, which wraps around to ~65000
++    //           when the window is partially dragged off the top or left of
++    //           the screen, breaking the focus handling there
++    const int32_t x11_x_pos =
++        static_cast<int32_t>(query_pointer_reply->root_x) -
++        query_pointer_reply->win_x;
++    const int32_t x11_y_pos =
++        static_cast<int32_t>(query_pointer_reply->root_y) -
++        query_pointer_reply->win_y;
+ 
+     // We need to offset the root-relative pointer position with the difference
+     // between `wine_window_`'s X11 and Win32 coordinates. Wine sadly does not
+@@ -1039,8 +1157,19 @@
+         xcb_get_property_reply(x11_connection_.get(), property_cookie, &error));
+     THROW_X11_ERROR(error);
+ 
++    // WINE-FIX: The property can exist but be empty (for instance when no
++    //           window is focused), reading it would then read garbage
++    if (property_reply->type == XCB_ATOM_NONE ||
++        xcb_get_property_value_length(property_reply.get()) <
++            static_cast<int>(sizeof(xcb_window_t))) {
++        return false;
++    }
++
+     const xcb_window_t active_window = *static_cast<xcb_window_t*>(
+         xcb_get_property_value(property_reply.get()));
++    if (active_window == XCB_NONE) {
++        return false;
++    }
+ 
+     return is_child_window_or_same(*x11_connection_, wine_window_,
+                                    active_window);
+@@ -1062,23 +1191,11 @@
+         return "DEBUG: new host_window: " + std::to_string(new_host_window);
+     });
+ 
+-    // We need to readjust the event masks for the new host window, keeping the
+-    // (very probable) possibility in mind that the old host window is the same
+-    // as the parent window or that the parent window now is the host window.
+-    if (host_window_ != parent_window_) {
+-        constexpr uint32_t no_event_mask = XCB_EVENT_MASK_NO_EVENT;
+-        xcb_change_window_attributes(x11_connection_.get(), host_window_,
+-                                     XCB_CW_EVENT_MASK, &no_event_mask);
+-    }
+-
+-    if (new_host_window == parent_window_) {
+-        xcb_change_window_attributes(x11_connection_.get(), new_host_window,
+-                                     XCB_CW_EVENT_MASK, &parent_event_mask);
+-    } else {
+-        xcb_change_window_attributes(x11_connection_.get(), new_host_window,
+-                                     XCB_CW_EVENT_MASK, &host_event_mask);
+-    }
+-
++    // WINE-FIX: Event masks are now managed by `retrack_ancestor_windows()`,
++    //           which subscribes to every ancestor (the host window is always
++    //           either `parent_window_` or one of its ancestors). The old
++    //           code cleared the mask of the previous host window even if it
++    //           was still an ancestor, which stopped position updates.
+     host_window_ = new_host_window;
+     xcb_flush(x11_connection_.get());
+ }

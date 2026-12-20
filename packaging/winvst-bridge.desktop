@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=WinVST Bridge
+GenericName=Windows Plugin Bridge
+Comment=Set up Windows VST2, VST3 and CLAP plugins for your Linux DAW with yabridge
+Exec=winvst-bridge
+Icon=winvst-bridge
+Terminal=false
+Categories=AudioVideo;Audio;Settings;
+Keywords=vst;vst3;clap;yabridge;wine;plugin;daw;audio;

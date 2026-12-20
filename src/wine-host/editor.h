@@ -16,8 +16,10 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include <windows.h>
 #include <function2/function2.hpp>
@@ -321,9 +323,39 @@ class Editor {
     void redetect_host_window() noexcept;
 
     /**
-     * Get offset of parent window to fix mouse coordinates.
+     * WINE-FIX: Subscribe to `StructureNotify` on every ancestor of
+     * `parent_window_` up to (and including) the child of the root window,
+     * which is usually the window manager's frame. Moving the DAW's window only
+     * generates `ConfigureNotify` events on the topmost windows, so if we only
+     * listen on `host_window_` (which may be an inner window when the host
+     * doesn't set `WM_WINDOW_ROLE`), Wine never learns that the window moved.
+     * That results in offset mouse clicks and popups/menus opening in the old
+     * location with Wine 9.22+ and Wine 10/11. Called from the constructor and
+     * after every `ReparentNotify`.
      */
-    std::array<int16_t, 2> get_parent_window_offset();
+    void retrack_ancestor_windows() noexcept;
+
+    /**
+     * WINE-FIX: Emulate what a window manager does for a managed window (ICCCM
+     * 4.1.5): send Wine a synthetic `ConfigureNotify` containing the Wine
+     * window's _absolute_ root position and its _own_ size. The old code sent
+     * the size of the parent window instead (and 0x0 when the parent had not
+     * yet received an event), which made Wine resize the plugin's Win32 window
+     * to the wrong size with the new window state tracking in Wine 10+.
+     *
+     * @param force Send the event even if the geometry didn't change since the
+     *   last event we sent. Used after Wine itself reconfigured its window,
+     *   since the X server then sends Wine a real event with relative (0, 0)
+     *   coordinates that we need to correct.
+     */
+    void sync_wine_window_config(bool force) noexcept;
+
+    /**
+     * WINE-FIX: Set the ICCCM `WM_STATE` property on `wine_window_`. Wine 9.22+
+     * waits for this property to change after mapping and unmapping managed
+     * windows.
+     */
+    void set_wine_wm_state(uint32_t state) noexcept;
 
     /**
      * Reparent `child` to `new_parent`. This includes the flush.
@@ -353,11 +385,22 @@ class Editor {
     Size wrapper_window_size_;
 
     /**
-     * Last received configurations for the host and parent windows.
+     * WINE-FIX: The ancestors of `parent_window_` (excluding `parent_window_`
+     * itself) we're currently listening to for `StructureNotify` events.
      */
-    xcb_configure_notify_event_t host_window_config_;
-    xcb_configure_notify_event_t parent_window_config_;
-    bool parent_window_config_abs_;
+    std::vector<xcb_window_t> tracked_ancestors_;
+
+    /**
+     * WINE-FIX: The last geometry (absolute x, absolute y, width, height) we
+     * told Wine about through a synthetic `ConfigureNotify`, used to avoid
+     * flooding Wine with identical events while the DAW window is dragged.
+     */
+    std::optional<std::array<int32_t, 4>> last_sent_config_;
+
+    /**
+     * WINE-FIX: The atom corresponding to `_NET_FRAME_EXTENTS`.
+     */
+    xcb_atom_t net_frame_extents_property_;
 
     /**
      * The atom corresponding to `WM_STATE`.
