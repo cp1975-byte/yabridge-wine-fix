@@ -13,6 +13,16 @@ packages.
 > tracker and its Discord, go to <https://github.com/robbert-vdh/yabridge>.
 > Please report problems with this fork here, not upstream.
 
+## What's new
+
+| Version | Changes |
+|---|---|
+| **5.1.1-3** | Plugins you resize by **dragging a corner of their editor** (Roland Cloud TR-707, TR-808 and others) can be resized again. Tested in REAPER 7 with the TR-707 VST3 on Wine 12.0-rc3 Staging: from 400×233 to 896×521 and back. |
+| **5.1.1-2** | The VST3 size check no longer snaps the editor back when the host resizes it. VST3 plugins that resize their own window now get the host to follow. Plugins repaint after being shown or resized, so no more black areas. |
+| **5.1.1-1** | First release: plugin windows work on Wine 9.22 and newer (mouse clicks in the right place, menus where they belong, no blank editors after reopening), WinVST Bridge app, `.deb`, `.rpm` and Arch packages. |
+
+The full list is in [`CHANGELOG.md`](CHANGELOG.md).
+
 ## What is fixed
 
 Since Wine 9.22, Wine manages windows more strictly. Older yabridge builds then
@@ -50,6 +60,11 @@ distro's `wine`). Then download the package for your distro from the
 | Fedora, openSUSE, Nobara | `.rpm` | `sudo dnf install ./yabridge-wine-fix-*.x86_64.rpm` |
 | Arch, Manjaro, EndeavourOS | `.pkg.tar.zst` | `sudo pacman -U yabridge-wine-fix-*-x86_64.pkg.tar.zst` |
 | Anything else | `.tar.gz` | unpack, then copy the `yabridge` folder to `~/.local/share/yabridge` |
+
+> [!IMPORTANT]
+> Update by installing the newest package over the old one. The package's
+> files in `/usr/bin` are used before any copy in `~/.local/share/yabridge`,
+> so an older package hides a newer manual install.
 
 The package replaces any other yabridge package. It installs `yabridge-host.exe`,
 `yabridgectl` and `winvst-bridge` to `/usr/bin`, and the yabridge libraries to
