@@ -23,6 +23,15 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - Fixed pointer maths overflowing when the window is dragged past the top or
   left edge of the screen.
 - Fixed reading `_NET_ACTIVE_WINDOW` without checking its length.
+- **Resizing plugin editors works again.** The VST3 size check no longer snaps
+  the editor back to its old size when the host resizes it (for instance while
+  you drag the DAW's plugin window). It now only corrects sizes shortly after
+  yabridge's own resize, at most every 250 ms and 10 times in a row.
+- When a VST3 plugin resizes its own window (its resize corner or a zoom
+  setting) without asking the host, yabridge now asks the host to resize the
+  editor, so it's no longer cut off at the old size.
+- Plugins are asked to repaint a few times after their editor is shown or
+  resized, so newly uncovered parts no longer stay black.
 
 ### Added (yabridge-wine-fix)
 

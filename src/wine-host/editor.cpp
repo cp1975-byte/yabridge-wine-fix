@@ -52,6 +52,34 @@ using namespace std::literals::string_literals;
 constexpr size_t idle_timer_id = 1337;
 
 /**
+ * WINE-FIX: For how long after our own `Editor::resize()` a wrong wrapper
+ * window size is treated as a resize that didn't stick (the Ardour problem
+ * `check_size_mismatch()` was added for). After that, a different size means
+ * the host resized the window and we should leave it alone.
+ */
+constexpr std::chrono::milliseconds size_mismatch_grace_period(2000);
+
+/**
+ * WINE-FIX: Minimum time between two reported size mismatches, and the maximum
+ * number of reports until the sizes match again.
+ */
+constexpr std::chrono::milliseconds size_mismatch_report_interval(250);
+constexpr int max_size_mismatch_reports = 10;
+
+/**
+ * WINE-FIX: Configure requests from Wine that arrive this soon after our own
+ * `resize()` are Wine catching up with that resize, not the plugin asking for
+ * a new size.
+ */
+constexpr std::chrono::milliseconds own_resize_settle_time(500);
+
+/**
+ * WINE-FIX: How many idle timer ticks we ask the plugin to repaint its editor
+ * after it has been shown or resized.
+ */
+constexpr unsigned int redraws_after_resize = 4;
+
+/**
  * The X11 event mask for the host window, which in most DAWs except for Ardour
  * and REAPER will be the same as `parent_window_`.
  */
@@ -362,6 +390,12 @@ Editor::Editor(MainContext& main_context,
                          .count())),
       idle_timer_proc_([this, timer_proc = std::move(timer_proc)]() mutable {
           handle_x11_events();
+          // WINE-FIX: See `pending_redraws_`
+          if (pending_redraws_ > 0) {
+              pending_redraws_--;
+              RedrawWindow(win32_window_.handle_, nullptr, nullptr,
+                           RDW_INVALIDATE | RDW_ALLCHILDREN);
+          }
           if (timer_proc) {
               (*timer_proc)();
           }
@@ -461,9 +495,38 @@ void Editor::resize(uint16_t width, uint16_t height) {
     //       using the CLAP JUCE Extensions.
     wrapper_window_size_.width = width;
     wrapper_window_size_.height = height;
+
+    // WINE-FIX: Remember when we resized, so `check_size_mismatch()` and the
+    //           `ConfigureRequest` handler can tell our own resizes apart from
+    //           the host's and the plugin's. A size the plugin asked for is
+    //           settled now that the host gave us a size.
+    last_resize_time_ = std::chrono::steady_clock::now();
+    plugin_requested_size_.reset();
+    pending_redraws_ = redraws_after_resize;
 }
 
 std::optional<Size> Editor::check_size_mismatch() {
+    const auto now = std::chrono::steady_clock::now();
+
+    // WINE-FIX: The plugin resized its own window, pass that on to the host
+    if (plugin_requested_size_) {
+        if (now - last_size_mismatch_report_ < size_mismatch_report_interval) {
+            return std::nullopt;
+        }
+        last_size_mismatch_report_ = now;
+
+        const Size requested = *plugin_requested_size_;
+        plugin_requested_size_.reset();
+        logger_.log_editor_trace([&]() {
+            return "DEBUG: Asking the host to resize the editor to " +
+                   std::to_string(requested.width) + "x" +
+                   std::to_string(requested.height) +
+                   " because the plugin resized its window";
+        });
+
+        return requested;
+    }
+
     xcb_generic_error_t* error = nullptr;
     const xcb_get_geometry_cookie_t cookie =
         xcb_get_geometry(x11_connection_.get(), wrapper_window_.window_);
@@ -485,14 +548,33 @@ std::optional<Size> Editor::check_size_mismatch() {
                    std::to_string(wrapper_window_size_.height);
         });
 
+        // WINE-FIX: Long after our own resize, a different size means the
+        //           host resized the editor itself (the user is dragging the
+        //           DAW's window, and the host will call `onSize()` next).
+        //           Snapping the window back to the old size here is what made
+        //           plugins impossible to resize in some hosts. We also don't
+        //           want to send a blocking `resizeView()` on every tick.
+        if (now - last_resize_time_ > size_mismatch_grace_period ||
+            size_mismatch_reports_ >= max_size_mismatch_reports ||
+            now - last_size_mismatch_report_ < size_mismatch_report_interval) {
+            return std::nullopt;
+        }
+        last_size_mismatch_report_ = now;
+        size_mismatch_reports_++;
+
         return wrapper_window_size_;
     }
+
+    size_mismatch_reports_ = 0;
 
     return std::nullopt;
 }
 
 void Editor::show() noexcept {
     ShowWindow(win32_window_.handle_, SW_SHOWNORMAL);
+
+    // WINE-FIX: Make sure the plugin paints at its final size
+    pending_redraws_ = redraws_after_resize;
 }
 
 void Editor::retrack_ancestor_windows() noexcept {
@@ -742,6 +824,32 @@ void Editor::handle_x11_events() noexcept {
                     xcb_configure_window(x11_connection_.get(), wine_window_,
                                          value_mask, values.data());
                     xcb_flush(x11_connection_.get());
+
+                    // WINE-FIX: If the plugin resized its Win32 window itself
+                    //           (some plugins call `SetWindowPos()` on the
+                    //           window we gave them instead of, or before,
+                    //           asking the host), remember the new size so
+                    //           the host can be asked to resize the editor.
+                    //           Requests right after our own `resize()` are
+                    //           just Wine catching up with that.
+                    const bool changes_size =
+                        (event->value_mask & (XCB_CONFIG_WINDOW_WIDTH |
+                                              XCB_CONFIG_WINDOW_HEIGHT)) != 0;
+                    if (changes_size && event->width > 0 &&
+                        event->height > 0 &&
+                        (event->width != wrapper_window_size_.width ||
+                         event->height != wrapper_window_size_.height) &&
+                        std::chrono::steady_clock::now() - last_resize_time_ >
+                            own_resize_settle_time) {
+                        logger_.log_editor_trace([&]() {
+                            return "DEBUG: The plugin resized its window to " +
+                                   std::to_string(event->width) + "x" +
+                                   std::to_string(event->height);
+                        });
+                        plugin_requested_size_ =
+                            Size{.width = event->width,
+                                 .height = event->height};
+                    }
 
                     // WINE-FIX: ICCCM 4.1.5: a window manager must answer a
                     //           configure request with a synthetic

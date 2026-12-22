@@ -17,6 +17,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -212,6 +213,12 @@ class Editor {
      * match. This is used as a workaround for VST3 plugins where rapid
      * resizing during mutual recursion can cause the X11 window to get stuck
      * at an intermediate size.
+     *
+     * WINE-FIX: Mismatches are only reported shortly after our own `resize()`,
+     * at most every 250 ms and at most 10 times in a row, so we no longer fight
+     * the host when it resizes the editor. This also returns the size the
+     * plugin asked for when it resized its own window (see
+     * `plugin_requested_size_`).
      */
     std::optional<Size> check_size_mismatch();
 
@@ -396,6 +403,42 @@ class Editor {
      * flooding Wine with identical events while the DAW window is dragged.
      */
     std::optional<std::array<int32_t, 4>> last_sent_config_;
+
+    /**
+     * WINE-FIX: When `resize()` was last called. `check_size_mismatch()` only
+     * puts the wrapper window back to the size we asked for shortly after we
+     * resized it ourselves. A mismatch later on means the host resized the
+     * window (for instance because the user is dragging the DAW's plugin
+     * window), and snapping back would make the plugin impossible to resize.
+     */
+    std::chrono::steady_clock::time_point last_resize_time_{};
+
+    /**
+     * WINE-FIX: How often `check_size_mismatch()` reported a mismatch since the
+     * sizes last matched, and when it last did so. Every report is a blocking
+     * `IPlugFrame::resizeView()` call, so we don't want to do that on every
+     * event loop tick.
+     */
+    int size_mismatch_reports_ = 0;
+    std::chrono::steady_clock::time_point last_size_mismatch_report_{};
+
+    /**
+     * WINE-FIX: A new size the plugin asked for by resizing its Win32 window
+     * itself (`SetWindowPos()` on the window we gave it) instead of through the
+     * plugin API. Only the window manager (us) sees that request, so the host
+     * would never know about it and the editor would stay cut off at its old
+     * size. `check_size_mismatch()` hands it to the VST3 bridge, which then
+     * asks the host to resize the editor through `IPlugFrame::resizeView()`.
+     */
+    std::optional<Size> plugin_requested_size_;
+
+    /**
+     * WINE-FIX: The number of full repaints to request from the plugin, one per
+     * idle timer tick, after the editor has been shown or resized. Some
+     * plugins paint once before they know their final size and never again,
+     * leaving the newly uncovered part of the editor black after a resize.
+     */
+    unsigned int pending_redraws_ = 0;
 
     /**
      * WINE-FIX: The atom corresponding to `_NET_FRAME_EXTENTS`.

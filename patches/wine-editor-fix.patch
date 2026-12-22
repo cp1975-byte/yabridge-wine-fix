@@ -1,17 +1,31 @@
 --- a/src/wine-host/editor.h
 +++ b/src/wine-host/editor.h
-@@ -16,8 +16,10 @@
+@@ -16,8 +16,11 @@
  
  #pragma once
  
 +#include <array>
++#include <chrono>
  #include <memory>
  #include <optional>
 +#include <vector>
  
  #include <windows.h>
  #include <function2/function2.hpp>
-@@ -321,9 +323,39 @@
+@@ -210,6 +213,12 @@
+      * match. This is used as a workaround for VST3 plugins where rapid
+      * resizing during mutual recursion can cause the X11 window to get stuck
+      * at an intermediate size.
++     *
++     * WINE-FIX: Mismatches are only reported shortly after our own `resize()`,
++     * at most every 250 ms and at most 10 times in a row, so we no longer fight
++     * the host when it resizes the editor. This also returns the size the
++     * plugin asked for when it resized its own window (see
++     * `plugin_requested_size_`).
+      */
+     std::optional<Size> check_size_mismatch();
+ 
+@@ -321,9 +330,39 @@
      void redetect_host_window() noexcept;
  
      /**
@@ -40,20 +54,20 @@
 +     *   last event we sent. Used after Wine itself reconfigured its window,
 +     *   since the X server then sends Wine a real event with relative (0, 0)
 +     *   coordinates that we need to correct.
-      */
--    std::array<int16_t, 2> get_parent_window_offset();
++     */
 +    void sync_wine_window_config(bool force) noexcept;
 +
 +    /**
 +     * WINE-FIX: Set the ICCCM `WM_STATE` property on `wine_window_`. Wine 9.22+
 +     * waits for this property to change after mapping and unmapping managed
 +     * windows.
-+     */
+      */
+-    std::array<int16_t, 2> get_parent_window_offset();
 +    void set_wine_wm_state(uint32_t state) noexcept;
  
      /**
       * Reparent `child` to `new_parent`. This includes the flush.
-@@ -353,11 +385,22 @@
+@@ -353,11 +392,58 @@
      Size wrapper_window_size_;
  
      /**
@@ -69,6 +83,42 @@
 +     * flooding Wine with identical events while the DAW window is dragged.
 +     */
 +    std::optional<std::array<int32_t, 4>> last_sent_config_;
++
++    /**
++     * WINE-FIX: When `resize()` was last called. `check_size_mismatch()` only
++     * puts the wrapper window back to the size we asked for shortly after we
++     * resized it ourselves. A mismatch later on means the host resized the
++     * window (for instance because the user is dragging the DAW's plugin
++     * window), and snapping back would make the plugin impossible to resize.
++     */
++    std::chrono::steady_clock::time_point last_resize_time_{};
++
++    /**
++     * WINE-FIX: How often `check_size_mismatch()` reported a mismatch since the
++     * sizes last matched, and when it last did so. Every report is a blocking
++     * `IPlugFrame::resizeView()` call, so we don't want to do that on every
++     * event loop tick.
++     */
++    int size_mismatch_reports_ = 0;
++    std::chrono::steady_clock::time_point last_size_mismatch_report_{};
++
++    /**
++     * WINE-FIX: A new size the plugin asked for by resizing its Win32 window
++     * itself (`SetWindowPos()` on the window we gave it) instead of through the
++     * plugin API. Only the window manager (us) sees that request, so the host
++     * would never know about it and the editor would stay cut off at its old
++     * size. `check_size_mismatch()` hands it to the VST3 bridge, which then
++     * asks the host to resize the editor through `IPlugFrame::resizeView()`.
++     */
++    std::optional<Size> plugin_requested_size_;
++
++    /**
++     * WINE-FIX: The number of full repaints to request from the plugin, one per
++     * idle timer tick, after the editor has been shown or resized. Some
++     * plugins paint once before they know their final size and never again,
++     * leaving the newly uncovered part of the editor black after a resize.
++     */
++    unsigned int pending_redraws_ = 0;
 +
 +    /**
 +     * WINE-FIX: The atom corresponding to `_NET_FRAME_EXTENTS`.
@@ -90,7 +140,42 @@
  #include <iostream>
  #include <sstream>
  
-@@ -78,7 +79,16 @@
+@@ -51,6 +52,34 @@
+ constexpr size_t idle_timer_id = 1337;
+ 
+ /**
++ * WINE-FIX: For how long after our own `Editor::resize()` a wrong wrapper
++ * window size is treated as a resize that didn't stick (the Ardour problem
++ * `check_size_mismatch()` was added for). After that, a different size means
++ * the host resized the window and we should leave it alone.
++ */
++constexpr std::chrono::milliseconds size_mismatch_grace_period(2000);
++
++/**
++ * WINE-FIX: Minimum time between two reported size mismatches, and the maximum
++ * number of reports until the sizes match again.
++ */
++constexpr std::chrono::milliseconds size_mismatch_report_interval(250);
++constexpr int max_size_mismatch_reports = 10;
++
++/**
++ * WINE-FIX: Configure requests from Wine that arrive this soon after our own
++ * `resize()` are Wine catching up with that resize, not the plugin asking for
++ * a new size.
++ */
++constexpr std::chrono::milliseconds own_resize_settle_time(500);
++
++/**
++ * WINE-FIX: How many idle timer ticks we ask the plugin to repaint its editor
++ * after it has been shown or resized.
++ */
++constexpr unsigned int redraws_after_resize = 4;
++
++/**
+  * The X11 event mask for the host window, which in most DAWs except for Ardour
+  * and REAPER will be the same as `parent_window_`.
+  */
+@@ -78,7 +107,16 @@
   */
  constexpr uint32_t wrapper_event_mask =
      XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_STRUCTURE_NOTIFY |
@@ -108,7 +193,7 @@
  
  /**
   * The name of the X11 property on the root window used to denote the active
-@@ -110,6 +120,21 @@
+@@ -110,6 +148,21 @@
   */
  constexpr uint32_t icccm_wm_state_normal = 1;
  
@@ -130,7 +215,7 @@
  // `xdnd_aware_property_name` was moved to `editor.h` so the unity build
  // succeeds
  
-@@ -282,9 +307,8 @@
+@@ -282,9 +335,8 @@
        x11_connection_(xcb_connect(nullptr, nullptr), xcb_disconnect),
        dnd_proxy_handle_(WineXdndProxy::get_handle()),
        wrapper_window_size_(initial_size.value_or(Size(128, 128))),
@@ -142,7 +227,20 @@
        xcb_wm_state_property_(
            get_atom_by_name(*x11_connection_, icccm_wm_state_property_name)),
        xcb_wm_window_role_property_(
-@@ -402,6 +426,13 @@
+@@ -338,6 +390,12 @@
+                          .count())),
+       idle_timer_proc_([this, timer_proc = std::move(timer_proc)]() mutable {
+           handle_x11_events();
++          // WINE-FIX: See `pending_redraws_`
++          if (pending_redraws_ > 0) {
++              pending_redraws_--;
++              RedrawWindow(win32_window_.handle_, nullptr, nullptr,
++                           RDW_INVALIDATE | RDW_ALLCHILDREN);
++          }
+           if (timer_proc) {
+               (*timer_proc)();
+           }
+@@ -402,6 +460,13 @@
      xcb_flush(x11_connection_.get());
  
      do_reparent(wine_window_, wrapper_window_.window_);
@@ -156,8 +254,76 @@
  }
  
  void Editor::resize(uint16_t width, uint16_t height) {
-@@ -464,24 +495,118 @@
+@@ -430,9 +495,38 @@
+     //       using the CLAP JUCE Extensions.
+     wrapper_window_size_.width = width;
+     wrapper_window_size_.height = height;
++
++    // WINE-FIX: Remember when we resized, so `check_size_mismatch()` and the
++    //           `ConfigureRequest` handler can tell our own resizes apart from
++    //           the host's and the plugin's. A size the plugin asked for is
++    //           settled now that the host gave us a size.
++    last_resize_time_ = std::chrono::steady_clock::now();
++    plugin_requested_size_.reset();
++    pending_redraws_ = redraws_after_resize;
+ }
+ 
+ std::optional<Size> Editor::check_size_mismatch() {
++    const auto now = std::chrono::steady_clock::now();
++
++    // WINE-FIX: The plugin resized its own window, pass that on to the host
++    if (plugin_requested_size_) {
++        if (now - last_size_mismatch_report_ < size_mismatch_report_interval) {
++            return std::nullopt;
++        }
++        last_size_mismatch_report_ = now;
++
++        const Size requested = *plugin_requested_size_;
++        plugin_requested_size_.reset();
++        logger_.log_editor_trace([&]() {
++            return "DEBUG: Asking the host to resize the editor to " +
++                   std::to_string(requested.width) + "x" +
++                   std::to_string(requested.height) +
++                   " because the plugin resized its window";
++        });
++
++        return requested;
++    }
++
+     xcb_generic_error_t* error = nullptr;
+     const xcb_get_geometry_cookie_t cookie =
+         xcb_get_geometry(x11_connection_.get(), wrapper_window_.window_);
+@@ -454,34 +548,147 @@
+                    std::to_string(wrapper_window_size_.height);
+         });
+ 
++        // WINE-FIX: Long after our own resize, a different size means the
++        //           host resized the editor itself (the user is dragging the
++        //           DAW's window, and the host will call `onSize()` next).
++        //           Snapping the window back to the old size here is what made
++        //           plugins impossible to resize in some hosts. We also don't
++        //           want to send a blocking `resizeView()` on every tick.
++        if (now - last_resize_time_ > size_mismatch_grace_period ||
++            size_mismatch_reports_ >= max_size_mismatch_reports ||
++            now - last_size_mismatch_report_ < size_mismatch_report_interval) {
++            return std::nullopt;
++        }
++        last_size_mismatch_report_ = now;
++        size_mismatch_reports_++;
++
+         return wrapper_window_size_;
+     }
+ 
++    size_mismatch_reports_ = 0;
++
+     return std::nullopt;
+ }
+ 
+ void Editor::show() noexcept {
      ShowWindow(win32_window_.handle_, SW_SHOWNORMAL);
++
++    // WINE-FIX: Make sure the plugin paints at its final size
++    pending_redraws_ = redraws_after_resize;
  }
  
 -std::array<int16_t, 2> Editor::get_parent_window_offset() {
@@ -189,7 +355,7 @@
 +                                         XCB_CW_EVENT_MASK,
 +                                         &ancestor_event_mask);
 +        }
-+
+ 
 +        logger_.log_editor_trace([&]() {
 +            return "DEBUG: Tracking " + std::to_string(new_ancestors.size()) +
 +                   " ancestor window(s) of " + std::to_string(parent_window_);
@@ -202,7 +368,7 @@
 +                  << error.what() << std::endl;
 +    }
 +}
- 
++
 +void Editor::sync_wine_window_config(bool force) noexcept {
      xcb_generic_error_t* error = nullptr;
 -    const xcb_window_t root =
@@ -288,7 +454,7 @@
  }
  
  void Editor::handle_x11_events() noexcept {
-@@ -524,6 +649,12 @@
+@@ -524,6 +731,12 @@
  
                      redetect_host_window();
  
@@ -301,7 +467,7 @@
                      // If the `editor_force_dnd` option is set, we'll strip
                      // `XdndAware` from all of `wine_window_`'s ancestors
                      // (including `parent_window_`) to forcefully enable
-@@ -573,81 +704,19 @@
+@@ -573,81 +786,19 @@
                                 (is_synthetic_event ? " (synthetic)" : "");
                      });
  
@@ -396,10 +562,36 @@
                      }
                  } break;
                  // We're listening for `ConfigureRequest` events on the wrapper
-@@ -673,6 +742,13 @@
+@@ -673,6 +824,39 @@
                      xcb_configure_window(x11_connection_.get(), wine_window_,
                                           value_mask, values.data());
                      xcb_flush(x11_connection_.get());
++
++                    // WINE-FIX: If the plugin resized its Win32 window itself
++                    //           (some plugins call `SetWindowPos()` on the
++                    //           window we gave them instead of, or before,
++                    //           asking the host), remember the new size so
++                    //           the host can be asked to resize the editor.
++                    //           Requests right after our own `resize()` are
++                    //           just Wine catching up with that.
++                    const bool changes_size =
++                        (event->value_mask & (XCB_CONFIG_WINDOW_WIDTH |
++                                              XCB_CONFIG_WINDOW_HEIGHT)) != 0;
++                    if (changes_size && event->width > 0 &&
++                        event->height > 0 &&
++                        (event->width != wrapper_window_size_.width ||
++                         event->height != wrapper_window_size_.height) &&
++                        std::chrono::steady_clock::now() - last_resize_time_ >
++                            own_resize_settle_time) {
++                        logger_.log_editor_trace([&]() {
++                            return "DEBUG: The plugin resized its window to " +
++                                   std::to_string(event->width) + "x" +
++                                   std::to_string(event->height);
++                        });
++                        plugin_requested_size_ =
++                            Size{.width = event->width,
++                                 .height = event->height};
++                    }
 +
 +                    // WINE-FIX: ICCCM 4.1.5: a window manager must answer a
 +                    //           configure request with a synthetic
@@ -410,7 +602,7 @@
                  } break;
                  // We're listening for `MapRequest` events on the wrapper
                  // window. This is received whenever Wine wants to map its
-@@ -691,13 +767,38 @@
+@@ -691,13 +875,38 @@
                      });
                      xcb_map_window(x11_connection_.get(), wine_window_);
  
@@ -456,7 +648,7 @@
                  } break;
                  // We want to grab keyboard input focus when the user hovers
                  // over our embedded Wine window AND that window is a child of
-@@ -728,6 +829,18 @@
+@@ -728,6 +937,18 @@
                                 ")";
                      });
  
@@ -475,7 +667,7 @@
                      if (window == parent_window_ ||
                          window == wrapper_window_.window_) {
                          // In case the WM somehow does not support
-@@ -1000,10 +1113,15 @@
+@@ -1000,10 +1221,15 @@
      // We know the mouse coordinates relative to the root window, and we know
      // the mouse coordinates relative to `wine_window_`, so we can skip a
      // request by calculating Wine window's coordinates ourself.
@@ -495,7 +687,7 @@
  
      // We need to offset the root-relative pointer position with the difference
      // between `wine_window_`'s X11 and Win32 coordinates. Wine sadly does not
-@@ -1039,8 +1157,19 @@
+@@ -1039,8 +1265,19 @@
          xcb_get_property_reply(x11_connection_.get(), property_cookie, &error));
      THROW_X11_ERROR(error);
  
@@ -515,7 +707,7 @@
  
      return is_child_window_or_same(*x11_connection_, wine_window_,
                                     active_window);
-@@ -1062,23 +1191,11 @@
+@@ -1062,23 +1299,11 @@
          return "DEBUG: new host_window: " + std::to_string(new_host_window);
      });
  
