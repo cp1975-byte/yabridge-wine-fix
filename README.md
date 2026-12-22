@@ -30,6 +30,7 @@ small window manager for the embedded plugin window:
 | Position was not re-checked when the mouse entered the editor | Re-check (deduplicated) on `EnterNotify` |
 | 16-bit unsigned pointer maths broke with windows dragged past the top/left edge | Signed 32-bit maths |
 | `_NET_ACTIVE_WINDOW` was read without a length check | Check it |
+| Plugins resized by **dragging a corner** (Roland Cloud TR-707, TR-808…) jumped back to their old size, because Wine sent `WM_MOUSELEAVE` while the plugin still held the mouse | Hold `WM_MOUSELEAVE` back while the plugin has the mouse captured, like Windows |
 | The VST3 size check **snapped the editor back** whenever the host resized it, so plugins couldn't be resized | Only correct sizes right after yabridge's own resize, and rate-limit it |
 | A VST3 plugin that resized its own window stayed **cut off**, because the host never heard about it | Ask the host to resize the editor |
 | Parts of an editor stayed **black** after a resize | Ask the plugin to repaint after showing or resizing |

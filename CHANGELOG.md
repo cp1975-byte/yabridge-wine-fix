@@ -23,6 +23,14 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 - Fixed pointer maths overflowing when the window is dragged past the top or
   left edge of the screen.
 - Fixed reading `_NET_ACTIVE_WINDOW` without checking its length.
+- **Plugins that you resize by dragging a corner of their editor** (Roland
+  Cloud plugins such as the TR-707 and TR-808, and others) can be resized
+  again. Wine posts `WM_MOUSELEAVE` as soon as the cursor crosses the window's
+  edge, even while the plugin has captured the mouse, which Windows never
+  does. The plugin then cancelled the drag and jumped back to its old size.
+  yabridge now holds those messages back while the window has the capture and
+  delivers them when the capture ends. Tested in REAPER 7 with the Roland Cloud
+  TR-707 VST3 on Wine 12.0-rc3 Staging: 400×233 to 896×521 and back.
 - **Resizing plugin editors works again.** The VST3 size check no longer snaps
   the editor back to its old size when the host resizes it (for instance while
   you drag the DAW's plugin window). It now only corrects sizes shortly after

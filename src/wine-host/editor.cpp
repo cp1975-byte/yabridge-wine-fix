@@ -324,6 +324,105 @@ DeferredWin32Window::~DeferredWin32Window() noexcept {
     }
 }
 
+namespace {
+
+// WINE-FIX: State for `CapturedMouseLeaveFilter`. All editors live on the same
+//           GUI thread, so the hooks and this state are shared between them.
+int mouse_leave_filter_users = 0;
+HHOOK mouse_leave_get_message_hook = nullptr;
+HHOOK mouse_leave_call_wnd_proc_hook = nullptr;
+// The window whose `WM_MOUSELEAVE` we held back because it had the capture
+HWND held_back_mouse_leave_window = nullptr;
+
+LRESULT CALLBACK mouse_leave_get_message_proc(int code,
+                                              WPARAM wParam,
+                                              LPARAM lParam) {
+    if (code == HC_ACTION) {
+        MSG* msg = reinterpret_cast<MSG*>(lParam);
+        if (msg->message == WM_MOUSELEAVE && msg->hwnd &&
+            GetCapture() == msg->hwnd) {
+            // Windows doesn't send this while the window has the capture, so
+            // turn it into a no-op and deliver it when the capture ends
+            if (wParam == PM_REMOVE) {
+                held_back_mouse_leave_window = msg->hwnd;
+            }
+            msg->message = WM_NULL;
+            msg->wParam = 0;
+            msg->lParam = 0;
+        }
+    }
+
+    return CallNextHookEx(mouse_leave_get_message_hook, code, wParam, lParam);
+}
+
+LRESULT CALLBACK mouse_leave_call_wnd_proc_proc(int code,
+                                                WPARAM wParam,
+                                                LPARAM lParam) {
+    if (code == HC_ACTION && held_back_mouse_leave_window) {
+        const CWPSTRUCT* message = reinterpret_cast<CWPSTRUCT*>(lParam);
+        if (message->message == WM_CAPTURECHANGED &&
+            message->hwnd == held_back_mouse_leave_window) {
+            const HWND window = held_back_mouse_leave_window;
+            held_back_mouse_leave_window = nullptr;
+
+            // Now that the capture is gone, do what Windows would have done:
+            // tell the window the mouse left if it's no longer over it, or
+            // keep tracking it if it is
+            POINT cursor_pos{};
+            if (IsWindow(window) && GetCursorPos(&cursor_pos)) {
+                if (WindowFromPoint(cursor_pos) == window) {
+                    TRACKMOUSEEVENT track{};
+                    track.cbSize = sizeof(track);
+                    track.dwFlags = TME_LEAVE;
+                    track.hwndTrack = window;
+                    TrackMouseEvent(&track);
+                } else {
+                    PostMessage(window, WM_MOUSELEAVE, 0, 0);
+                }
+            }
+        }
+    }
+
+    return CallNextHookEx(mouse_leave_call_wnd_proc_hook, code, wParam,
+                          lParam);
+}
+
+}  // namespace
+
+CapturedMouseLeaveFilter::CapturedMouseLeaveFilter() noexcept {
+    if (mouse_leave_filter_users++ == 0) {
+        const DWORD thread_id = GetCurrentThreadId();
+        mouse_leave_get_message_hook = SetWindowsHookExW(
+            WH_GETMESSAGE, mouse_leave_get_message_proc, nullptr, thread_id);
+        mouse_leave_call_wnd_proc_hook =
+            SetWindowsHookExW(WH_CALLWNDPROC, mouse_leave_call_wnd_proc_proc,
+                              nullptr, thread_id);
+        if (!mouse_leave_get_message_hook || !mouse_leave_call_wnd_proc_hook) {
+            std::cerr << "WARNING: Could not install the mouse leave filter, "
+                         "plugins that resize by dragging may not work"
+                      << std::endl;
+        }
+    }
+}
+
+CapturedMouseLeaveFilter::CapturedMouseLeaveFilter(
+    const CapturedMouseLeaveFilter&) noexcept
+    : CapturedMouseLeaveFilter() {}
+
+CapturedMouseLeaveFilter::~CapturedMouseLeaveFilter() noexcept {
+    if (--mouse_leave_filter_users == 0) {
+        if (mouse_leave_get_message_hook) {
+            UnhookWindowsHookEx(mouse_leave_get_message_hook);
+            mouse_leave_get_message_hook = nullptr;
+        }
+        if (mouse_leave_call_wnd_proc_hook) {
+            UnhookWindowsHookEx(mouse_leave_call_wnd_proc_hook);
+            mouse_leave_call_wnd_proc_hook = nullptr;
+        }
+        held_back_mouse_leave_window = nullptr;
+    }
+}
+
 Editor::Editor(MainContext& main_context,
                const Configuration& config,
                Logger& logger,

@@ -129,6 +129,34 @@ class DeferredWin32Window {
 };
 
 /**
+ * WINE-FIX: On Windows, a window that has captured the mouse (`SetCapture()`)
+ * does not get `WM_MOUSELEAVE` while it holds the capture, even when the
+ * cursor goes outside of it. Wine's `TrackMouseEvent()` implementation ignores
+ * the capture and posts `WM_MOUSELEAVE` as soon as the cursor crosses the
+ * window's edge. Plugins that are resized by dragging a corner of their editor
+ * (Roland Cloud plugins like the TR-707 and TR-808, among others) treat that as
+ * the end of the drag and jump back to their old size, so they could never be
+ * made larger. This installs thread-local message hooks on the GUI thread that
+ * hold back those messages while the target window has the capture, and
+ * deliver them (or re-arm the tracking) once the capture is released, like
+ * Windows does. Hooks are reference counted, so every editor can own one of
+ * these.
+ */
+class CapturedMouseLeaveFilter {
+   public:
+    CapturedMouseLeaveFilter() noexcept;
+    ~CapturedMouseLeaveFilter() noexcept;
+
+    // Every instance counts as one user of the shared hooks, so copies (and
+    // moves, which `Editor` needs) just add another user
+    CapturedMouseLeaveFilter(const CapturedMouseLeaveFilter&) noexcept;
+    CapturedMouseLeaveFilter& operator=(
+        const CapturedMouseLeaveFilter&) noexcept {
+        return *this;
+    }
+};
+
+/**
  * TODO: This documentation needs to be updated with the recent changes to how
  *       embedding is handled.
  *
@@ -384,6 +412,12 @@ class Editor {
      * per process, and it gets freed again when the last handle gets dropped.
      */
     WineXdndProxy::Handle dnd_proxy_handle_;
+
+    /**
+     * WINE-FIX: Holds back Wine's `WM_MOUSELEAVE` messages while the plugin
+     * has captured the mouse. See `CapturedMouseLeaveFilter`.
+     */
+    CapturedMouseLeaveFilter mouse_leave_filter_;
 
     /**
      * The size of the wrapper window. We'll prevent CLAP resize requests when

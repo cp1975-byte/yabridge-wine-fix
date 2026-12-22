@@ -12,7 +12,42 @@
  
  #include <windows.h>
  #include <function2/function2.hpp>
-@@ -210,6 +213,12 @@
+@@ -126,6 +129,34 @@
+ };
+ 
+ /**
++ * WINE-FIX: On Windows, a window that has captured the mouse (`SetCapture()`)
++ * does not get `WM_MOUSELEAVE` while it holds the capture, even when the
++ * cursor goes outside of it. Wine's `TrackMouseEvent()` implementation ignores
++ * the capture and posts `WM_MOUSELEAVE` as soon as the cursor crosses the
++ * window's edge. Plugins that are resized by dragging a corner of their editor
++ * (Roland Cloud plugins like the TR-707 and TR-808, among others) treat that as
++ * the end of the drag and jump back to their old size, so they could never be
++ * made larger. This installs thread-local message hooks on the GUI thread that
++ * hold back those messages while the target window has the capture, and
++ * deliver them (or re-arm the tracking) once the capture is released, like
++ * Windows does. Hooks are reference counted, so every editor can own one of
++ * these.
++ */
++class CapturedMouseLeaveFilter {
++   public:
++    CapturedMouseLeaveFilter() noexcept;
++    ~CapturedMouseLeaveFilter() noexcept;
++
++    // Every instance counts as one user of the shared hooks, so copies (and
++    // moves, which `Editor` needs) just add another user
++    CapturedMouseLeaveFilter(const CapturedMouseLeaveFilter&) noexcept;
++    CapturedMouseLeaveFilter& operator=(
++        const CapturedMouseLeaveFilter&) noexcept {
++        return *this;
++    }
++};
++
++/**
+  * TODO: This documentation needs to be updated with the recent changes to how
+  *       embedding is handled.
+  *
+@@ -210,6 +241,12 @@
       * match. This is used as a workaround for VST3 plugins where rapid
       * resizing during mutual recursion can cause the X11 window to get stuck
       * at an intermediate size.
@@ -25,7 +60,7 @@
       */
      std::optional<Size> check_size_mismatch();
  
-@@ -321,9 +330,39 @@
+@@ -321,9 +358,39 @@
      void redetect_host_window() noexcept;
  
      /**
@@ -67,7 +102,19 @@
  
      /**
       * Reparent `child` to `new_parent`. This includes the flush.
-@@ -353,11 +392,58 @@
+@@ -347,17 +414,70 @@
+     WineXdndProxy::Handle dnd_proxy_handle_;
+ 
+     /**
++     * WINE-FIX: Holds back Wine's `WM_MOUSELEAVE` messages while the plugin
++     * has captured the mouse. See `CapturedMouseLeaveFilter`.
++     */
++    CapturedMouseLeaveFilter mouse_leave_filter_;
++
++    /**
+      * The size of the wrapper window. We'll prevent CLAP resize requests when
+      * the wrapper window is already at the correct size.
+      */
      Size wrapper_window_size_;
  
      /**
@@ -215,7 +262,113 @@
  // `xdnd_aware_property_name` was moved to `editor.h` so the unity build
  // succeeds
  
-@@ -282,9 +335,8 @@
+@@ -271,6 +324,105 @@
+     }
+ }
+ 
++namespace {
++
++// WINE-FIX: State for `CapturedMouseLeaveFilter`. All editors live on the same
++//           GUI thread, so the hooks and this state are shared between them.
++int mouse_leave_filter_users = 0;
++HHOOK mouse_leave_get_message_hook = nullptr;
++HHOOK mouse_leave_call_wnd_proc_hook = nullptr;
++// The window whose `WM_MOUSELEAVE` we held back because it had the capture
++HWND held_back_mouse_leave_window = nullptr;
++
++LRESULT CALLBACK mouse_leave_get_message_proc(int code,
++                                              WPARAM wParam,
++                                              LPARAM lParam) {
++    if (code == HC_ACTION) {
++        MSG* msg = reinterpret_cast<MSG*>(lParam);
++        if (msg->message == WM_MOUSELEAVE && msg->hwnd &&
++            GetCapture() == msg->hwnd) {
++            // Windows doesn't send this while the window has the capture, so
++            // turn it into a no-op and deliver it when the capture ends
++            if (wParam == PM_REMOVE) {
++                held_back_mouse_leave_window = msg->hwnd;
++            }
++            msg->message = WM_NULL;
++            msg->wParam = 0;
++            msg->lParam = 0;
++        }
++    }
++
++    return CallNextHookEx(mouse_leave_get_message_hook, code, wParam, lParam);
++}
++
++LRESULT CALLBACK mouse_leave_call_wnd_proc_proc(int code,
++                                                WPARAM wParam,
++                                                LPARAM lParam) {
++    if (code == HC_ACTION && held_back_mouse_leave_window) {
++        const CWPSTRUCT* message = reinterpret_cast<CWPSTRUCT*>(lParam);
++        if (message->message == WM_CAPTURECHANGED &&
++            message->hwnd == held_back_mouse_leave_window) {
++            const HWND window = held_back_mouse_leave_window;
++            held_back_mouse_leave_window = nullptr;
++
++            // Now that the capture is gone, do what Windows would have done:
++            // tell the window the mouse left if it's no longer over it, or
++            // keep tracking it if it is
++            POINT cursor_pos{};
++            if (IsWindow(window) && GetCursorPos(&cursor_pos)) {
++                if (WindowFromPoint(cursor_pos) == window) {
++                    TRACKMOUSEEVENT track{};
++                    track.cbSize = sizeof(track);
++                    track.dwFlags = TME_LEAVE;
++                    track.hwndTrack = window;
++                    TrackMouseEvent(&track);
++                } else {
++                    PostMessage(window, WM_MOUSELEAVE, 0, 0);
++                }
++            }
++        }
++    }
++
++    return CallNextHookEx(mouse_leave_call_wnd_proc_hook, code, wParam,
++                          lParam);
++}
++
++}  // namespace
++
++CapturedMouseLeaveFilter::CapturedMouseLeaveFilter() noexcept {
++    if (mouse_leave_filter_users++ == 0) {
++        const DWORD thread_id = GetCurrentThreadId();
++        mouse_leave_get_message_hook = SetWindowsHookExW(
++            WH_GETMESSAGE, mouse_leave_get_message_proc, nullptr, thread_id);
++        mouse_leave_call_wnd_proc_hook =
++            SetWindowsHookExW(WH_CALLWNDPROC, mouse_leave_call_wnd_proc_proc,
++                              nullptr, thread_id);
++        if (!mouse_leave_get_message_hook || !mouse_leave_call_wnd_proc_hook) {
++            std::cerr << "WARNING: Could not install the mouse leave filter, "
++                         "plugins that resize by dragging may not work"
++                      << std::endl;
++        }
++    }
++}
++
++CapturedMouseLeaveFilter::CapturedMouseLeaveFilter(
++    const CapturedMouseLeaveFilter&) noexcept
++    : CapturedMouseLeaveFilter() {}
++
++CapturedMouseLeaveFilter::~CapturedMouseLeaveFilter() noexcept {
++    if (--mouse_leave_filter_users == 0) {
++        if (mouse_leave_get_message_hook) {
++            UnhookWindowsHookEx(mouse_leave_get_message_hook);
++            mouse_leave_get_message_hook = nullptr;
++        }
++        if (mouse_leave_call_wnd_proc_hook) {
++            UnhookWindowsHookEx(mouse_leave_call_wnd_proc_hook);
++            mouse_leave_call_wnd_proc_hook = nullptr;
++        }
++        held_back_mouse_leave_window = nullptr;
++    }
++}
++
+ Editor::Editor(MainContext& main_context,
+                const Configuration& config,
+                Logger& logger,
+@@ -282,9 +434,8 @@
        x11_connection_(xcb_connect(nullptr, nullptr), xcb_disconnect),
        dnd_proxy_handle_(WineXdndProxy::get_handle()),
        wrapper_window_size_(initial_size.value_or(Size(128, 128))),
@@ -227,7 +380,7 @@
        xcb_wm_state_property_(
            get_atom_by_name(*x11_connection_, icccm_wm_state_property_name)),
        xcb_wm_window_role_property_(
-@@ -338,6 +390,12 @@
+@@ -338,6 +489,12 @@
                           .count())),
        idle_timer_proc_([this, timer_proc = std::move(timer_proc)]() mutable {
            handle_x11_events();
@@ -240,7 +393,7 @@
            if (timer_proc) {
                (*timer_proc)();
            }
-@@ -402,6 +460,13 @@
+@@ -402,6 +559,13 @@
      xcb_flush(x11_connection_.get());
  
      do_reparent(wine_window_, wrapper_window_.window_);
@@ -254,7 +407,7 @@
  }
  
  void Editor::resize(uint16_t width, uint16_t height) {
-@@ -430,9 +495,38 @@
+@@ -430,9 +594,38 @@
      //       using the CLAP JUCE Extensions.
      wrapper_window_size_.width = width;
      wrapper_window_size_.height = height;
@@ -293,7 +446,7 @@
      xcb_generic_error_t* error = nullptr;
      const xcb_get_geometry_cookie_t cookie =
          xcb_get_geometry(x11_connection_.get(), wrapper_window_.window_);
-@@ -454,34 +548,147 @@
+@@ -454,34 +647,147 @@
                     std::to_string(wrapper_window_size_.height);
          });
  
@@ -355,12 +508,12 @@
 +                                         XCB_CW_EVENT_MASK,
 +                                         &ancestor_event_mask);
 +        }
- 
++
 +        logger_.log_editor_trace([&]() {
 +            return "DEBUG: Tracking " + std::to_string(new_ancestors.size()) +
 +                   " ancestor window(s) of " + std::to_string(parent_window_);
 +        });
-+
+ 
 +        tracked_ancestors_ = std::move(new_ancestors);
 +        xcb_flush(x11_connection_.get());
 +    } catch (const std::runtime_error& error) {
@@ -454,7 +607,7 @@
  }
  
  void Editor::handle_x11_events() noexcept {
-@@ -524,6 +731,12 @@
+@@ -524,6 +830,12 @@
  
                      redetect_host_window();
  
@@ -467,7 +620,7 @@
                      // If the `editor_force_dnd` option is set, we'll strip
                      // `XdndAware` from all of `wine_window_`'s ancestors
                      // (including `parent_window_`) to forcefully enable
-@@ -573,81 +786,19 @@
+@@ -573,81 +885,19 @@
                                 (is_synthetic_event ? " (synthetic)" : "");
                      });
  
@@ -562,7 +715,7 @@
                      }
                  } break;
                  // We're listening for `ConfigureRequest` events on the wrapper
-@@ -673,6 +824,39 @@
+@@ -673,6 +923,39 @@
                      xcb_configure_window(x11_connection_.get(), wine_window_,
                                           value_mask, values.data());
                      xcb_flush(x11_connection_.get());
@@ -602,7 +755,7 @@
                  } break;
                  // We're listening for `MapRequest` events on the wrapper
                  // window. This is received whenever Wine wants to map its
-@@ -691,13 +875,38 @@
+@@ -691,13 +974,38 @@
                      });
                      xcb_map_window(x11_connection_.get(), wine_window_);
  
@@ -648,7 +801,7 @@
                  } break;
                  // We want to grab keyboard input focus when the user hovers
                  // over our embedded Wine window AND that window is a child of
-@@ -728,6 +937,18 @@
+@@ -728,6 +1036,18 @@
                                 ")";
                      });
  
@@ -667,7 +820,7 @@
                      if (window == parent_window_ ||
                          window == wrapper_window_.window_) {
                          // In case the WM somehow does not support
-@@ -1000,10 +1221,15 @@
+@@ -1000,10 +1320,15 @@
      // We know the mouse coordinates relative to the root window, and we know
      // the mouse coordinates relative to `wine_window_`, so we can skip a
      // request by calculating Wine window's coordinates ourself.
@@ -687,7 +840,7 @@
  
      // We need to offset the root-relative pointer position with the difference
      // between `wine_window_`'s X11 and Win32 coordinates. Wine sadly does not
-@@ -1039,8 +1265,19 @@
+@@ -1039,8 +1364,19 @@
          xcb_get_property_reply(x11_connection_.get(), property_cookie, &error));
      THROW_X11_ERROR(error);
  
@@ -707,7 +860,7 @@
  
      return is_child_window_or_same(*x11_connection_, wine_window_,
                                     active_window);
-@@ -1062,23 +1299,11 @@
+@@ -1062,23 +1398,11 @@
          return "DEBUG: new host_window: " + std::to_string(new_host_window);
      });
  
