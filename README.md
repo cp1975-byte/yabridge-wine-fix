@@ -17,6 +17,7 @@ packages.
 
 | Version | Changes |
 |---|---|
+| **5.1.1-4** | WinVST Bridge explains how to keep **drum machine and sequencer displays in time with the sound** in REAPER, and can add a "REAPER (low latency)" launcher. See [Plugin displays in time with the sound](#plugin-displays-in-time-with-the-sound-reaper). |
 | **5.1.1-3** | Plugins you resize by **dragging a corner of their editor** (Roland Cloud TR-707, TR-808 and others) can be resized again. Tested in REAPER 7 with the TR-707 VST3 on Wine 12.0-rc3 Staging: from 400×233 to 896×521 and back. |
 | **5.1.1-2** | The VST3 size check no longer snaps the editor back when the host resizes it. VST3 plugins that resize their own window now get the host to follow. Plugins repaint after being shown or resized, so no more black areas. |
 | **5.1.1-1** | First release: plugin windows work on Wine 9.22 and newer (mouse clicks in the right place, menus where they belong, no blank editors after reopening), WinVST Bridge app, `.deb`, `.rpm` and Arch packages. |
@@ -83,6 +84,25 @@ The package replaces any other yabridge package. It installs `yabridge-host.exe`
 `yabridgectl` works exactly as described in the
 [upstream yabridge README](https://github.com/robbert-vdh/yabridge#readme), and
 both tools share the same settings file.
+
+## Plugin displays in time with the sound (REAPER)
+
+Step lights, playheads and meters in plugins like the Roland Cloud TR-808 are
+drawn from the audio the plugin is processing. With REAPER's defaults on
+PipeWire, the TR-808's step light ran **310 ms ahead** of the sound and skipped
+about 1 step in 5. yabridge isn't the cause (the plugin repaints every 50 ms).
+Two REAPER settings are:
+
+1. **Anticipative FX processing** computes plugins ahead of time. Right-click
+   the track > *Track performance options* > *Prevent anticipative FX*, or turn
+   off *Anticipative FX processing* in *Preferences > Audio > Buffering*.
+2. **Audio latency**: through PipeWire's PulseAudio layer REAPER got about
+   150 ms of latency and handled audio only about 12 times per second. Start
+   REAPER with `PULSE_LATENCY_MSEC=15` (WinVST Bridge > *Settings* can add a
+   *REAPER (low latency)* launcher to your app menu).
+
+With both: about **30 ms**, and **no skipped steps** (measured, 118 of 118
+steps).
 
 ## WinVST Bridge
 

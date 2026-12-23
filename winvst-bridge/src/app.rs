@@ -1,4 +1,5 @@
 use crate::compat::{self, Entry, DEFAULT_FRAME_RATE};
+use crate::daw;
 use crate::config::{self, clap_home, vst2_home, vst3_home, Config, Vst2Location, YabridgeFiles};
 use crate::fixer::{self, Job, Tool, WineInfo};
 use crate::scan::{self, SearchResults, Status};
@@ -65,6 +66,8 @@ pub struct BridgeApp {
 
     manual_path: String,
     new_blacklist: String,
+    reaper_path: Option<PathBuf>,
+    daw_msg: Option<Result<String, String>>,
     verify_msg: Shared<Option<Result<String, String>>>,
 
     screenshot: Option<PathBuf>,
@@ -140,6 +143,8 @@ impl BridgeApp {
             compat_new_pattern: String::new(),
             compat_msg: None,
             new_blacklist: String::new(),
+            reaper_path: daw::find_reaper(),
+            daw_msg: None,
             verify_msg: Arc::new(Mutex::new(None)),
             screenshot,
             frame: 0,
@@ -866,6 +871,65 @@ impl BridgeApp {
                     };
                 }
             });
+        });
+
+        section(ui, "Plugin display in time with the sound (REAPER)", |ui| {
+            ui.label(
+                "Drum machines and sequencers (Roland TR-808, TR-707…) draw their step lights from the audio \
+                 they are processing. Two REAPER settings make them run ahead of what you hear, or skip steps:",
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new("1. Anticipative FX processing").strong());
+            ui.label(
+                "REAPER computes plugins ahead of time, so the display can be about 0.3 s early. Right-click the \
+                 track > Track performance options > Prevent anticipative FX (or turn off Anticipative FX \
+                 processing under Preferences > Audio > Buffering for all tracks).",
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new("2. Audio latency").strong());
+            ui.label(format!(
+                "Through PipeWire's PulseAudio layer REAPER can get about 150 ms of latency and only handles audio \
+                 about 12 times per second, so the display jumps and skips steps. Starting REAPER with \
+                 PULSE_LATENCY_MSEC={} fixes that.",
+                daw::LOW_LATENCY_MSEC
+            ));
+            ui.horizontal(|ui| {
+                match &self.reaper_path {
+                    Some(reaper) => {
+                        ui.label(RichText::new("✔").color(GOOD));
+                        ui.label(RichText::new(reaper.display().to_string()).monospace());
+                        if ui.button("Add \"REAPER (low latency)\" to the app menu").clicked() {
+                            self.daw_msg = Some(daw::create_low_latency_launcher(reaper).map(|p| {
+                                format!("Added. Open \"REAPER (low latency)\" from the app menu ({})", p.display())
+                            }));
+                        }
+                        if daw::launcher_path().exists() && ui.button("Remove it").clicked() {
+                            self.daw_msg = Some(daw::remove_low_latency_launcher().map(|_| "Removed".to_string()));
+                        }
+                    }
+                    None => {
+                        ui.label(RichText::new("✖").color(BAD));
+                        ui.label("REAPER not found");
+                        if ui.small_button("Look again").clicked() {
+                            self.reaper_path = daw::find_reaper();
+                        }
+                    }
+                }
+            });
+            if let Some(r) = &self.daw_msg {
+                match r {
+                    Ok(m) => ui.label(RichText::new(m).color(GOOD)),
+                    Err(m) => ui.label(RichText::new(m).color(BAD)),
+                };
+            }
+            ui.label(
+                RichText::new(
+                    "Measured with the TR-808 in REAPER: 310 ms early and 1 in 5 steps skipped before; \
+                     about 30 ms and no skipped steps with both changes.",
+                )
+                .color(MUTED)
+                .small(),
+            );
         });
 
         section(ui, "Plugins VST2", |ui| {

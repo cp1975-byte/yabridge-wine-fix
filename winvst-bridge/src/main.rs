@@ -1,6 +1,7 @@
 mod app;
 mod compat;
 mod config;
+mod daw;
 mod fixer;
 mod pe;
 mod scan;

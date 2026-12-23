@@ -43,6 +43,11 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added (yabridge-wine-fix)
 
+- WinVST Bridge > Settings: a section on keeping plugin displays (step lights,
+  playheads) in time with the sound in REAPER (Prevent anticipative FX, low
+  audio latency), and a button that adds a "REAPER (low latency)" launcher
+  with `PULSE_LATENCY_MSEC=15`. Measured with the Roland Cloud TR-808: from
+  310 ms early with 1 in 5 steps skipped, to about 30 ms with none skipped.
 - **WinVST Bridge**, a graphical manager for plugin folders, syncing,
   compatibility options and the Wine fix.
 - `.deb`, `.rpm` and Arch packages built by GitHub Actions.
